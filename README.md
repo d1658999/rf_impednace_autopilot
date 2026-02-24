@@ -16,11 +16,11 @@ Desktop PyQt6 tool for loading Touchstone data, previewing matching networks (L/
 ## Usage
 
 1. Open a Touchstone file (`.s1p`, `.s2p`, `.s3p`, `.s4p`, `.snp`) from **File → Open** or **Ctrl+O**.
-2. Select port/topology and set target frequency + Z0.
-3. Adjust manual C/L controls for live preview, click **Auto-Tune** for the selected port, or **Auto-Tune All Ports** to tune every available port (up to 4).
+2. Configure **Simulation Setup** (sweep type/start/stop/points). The center schematic workspace updates with file, sweep, and port view.
+3. Left panel tuning controls use the active simulation sweep. Adjust manual C/L controls for live preview, click **Auto-Tune** for the selected port, or **Auto-Tune All Ports** to tune every available port (up to 4).
 4. Export current setup/result text via **File → Export Results** or **Ctrl+S**.
 
 ## Notes
 
-- Invalid tuning states (for example target frequency outside loaded range) show an error dialog.
+- Invalid tuning or simulation ranges (for example target frequency outside sweep range, or invalid sweep limits) are shown explicitly.
 - Malformed/unsupported Touchstone files show an error dialog on open.

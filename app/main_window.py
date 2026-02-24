@@ -14,10 +14,22 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QStatusBar,
     QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 from .optimizer import OptimizedComponent, optimize_matching_network
 from .port_panel import PortPanel, PortPanelState, Topology, TuneResultView
+from .schematic_workspace import SchematicWorkspace
+from .simulation_engine import (
+    SimulationResult,
+    SimulationSettings,
+    build_sweep_frequency_vector,
+    extract_traces_for_plotting,
+    interpolate_complex_sparameters,
+    validate_simulation_settings,
+)
+from .simulation_setup_panel import SimulationSetupPanel, SimulationSetupState
 from .smith_chart import SmithChartWidget
 from .sparams_plot import SParameterTrace, SParamsPlotWidget
 from .touchstone import TouchstoneData
@@ -32,6 +44,10 @@ class TuningKey:
     topology: Topology
     target_frequency_hz: float
     z0: float
+    sweep_type: str
+    sweep_start_hz: float
+    sweep_stop_hz: float
+    sweep_points: int
 
 
 @dataclass(frozen=True)
@@ -50,14 +66,18 @@ class MainWindow(QMainWindow):
 
         self._loaded_path: Path | None = None
         self._loaded_data: TouchstoneData | None = None
+        self._simulation_result: SimulationResult | None = None
+        self._simulation_error: str | None = None
         self._tuned_results: dict[TuningKey, TunedPortResult] = {}
 
+        self._simulation_setup_panel = SimulationSetupPanel(self)
         self._port_panel = PortPanel(self)
+        self._schematic_workspace = SchematicWorkspace(self)
         self._smith_chart = SmithChartWidget(self)
         self._sparams_plot = SParamsPlotWidget(self)
 
         self._file_info = "No file loaded"
-        self._freq_info = "Freq: -"
+        self._freq_info = "Sweep: -"
         self._port_info = "Ports: -"
 
         self._build_menu()
@@ -65,15 +85,23 @@ class MainWindow(QMainWindow):
         self._build_status_bar()
         self._wire_signals()
         self._refresh_status_bar()
+        self._refresh_workspace()
         self._sparams_plot.clear_traces("No Touchstone data loaded")
 
     def _wire_signals(self) -> None:
+        self._simulation_setup_panel.state_changed.connect(self._on_simulation_state_changed)
+        self._simulation_setup_panel.simulate_requested.connect(self._on_simulate_requested)
         self._port_panel.state_changed.connect(self._on_state_changed)
         self._port_panel.auto_tune_requested.connect(self._on_auto_tune_requested)
         self._port_panel.auto_tune_all_requested.connect(self._on_auto_tune_all_requested)
 
     def _build_menu(self) -> None:
-        menu = self.menuBar().addMenu("File")
+        menu_bar = self.menuBar()
+        if menu_bar is None:
+            raise RuntimeError("Menu bar is unavailable.")
+        menu = menu_bar.addMenu("File")
+        if menu is None:
+            raise RuntimeError("Failed to create File menu.")
 
         self._open_action = QAction("Open Touchstone (.snp)", self)
         self._open_action.setShortcut(QKeySequence.StandardKey.Open)
@@ -86,15 +114,23 @@ class MainWindow(QMainWindow):
         menu.addAction(self._export_action)
 
     def _build_layout(self) -> None:
+        left_panel = QWidget(self)
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addWidget(self._simulation_setup_panel)
+        left_layout.addWidget(self._port_panel)
+
         right_tabs = QTabWidget(self)
         right_tabs.addTab(self._smith_chart, "Smith Chart")
         right_tabs.addTab(self._sparams_plot, "S-Parameters")
 
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        splitter.addWidget(self._port_panel)
+        splitter.addWidget(left_panel)
+        splitter.addWidget(self._schematic_workspace)
         splitter.addWidget(right_tabs)
         splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(2, 2)
         self.setCentralWidget(splitter)
 
     def _build_status_bar(self) -> None:
@@ -103,6 +139,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_status_bar(self) -> None:
         status = self.statusBar()
+        if status is None:
+            return
         status.showMessage(f"{self._file_info} | {self._freq_info} | {self._port_info}")
 
     def _open_touchstone(self) -> None:
@@ -134,13 +172,30 @@ class MainWindow(QMainWindow):
         self._tuned_results.clear()
         self._port_panel.set_available_port_count(port_count)
         self._port_panel.clear_result()
+        self._simulation_setup_panel.set_sweep_defaults(
+            start_hz=float(frequency[0]),
+            stop_hz=float(frequency[-1]),
+            points=min(401, max(2, int(frequency.shape[0]))),
+        )
 
         self._file_info = f"File: {self._loaded_path.name}"
-        self._freq_info = f"Freq: {frequency[0]:.3e} .. {frequency[-1]:.3e} Hz"
+        self._freq_info = "Sweep: -"
         self._port_info = f"Ports: {port_count}"
         self._refresh_status_bar()
 
+        self._build_simulation_result(self._simulation_setup_panel.current_state(), show_error_dialog=False)
+        self._refresh_workspace()
         self._refresh_visuals(self._port_panel.current_state())
+
+    def _on_simulation_state_changed(self, setup_state: SimulationSetupState) -> None:
+        self._build_simulation_result(setup_state, show_error_dialog=False)
+        self._refresh_workspace()
+        self._apply_state_visuals(self._port_panel.current_state())
+
+    def _on_simulate_requested(self, setup_state: SimulationSetupState) -> None:
+        self._build_simulation_result(setup_state, show_error_dialog=True)
+        self._refresh_workspace()
+        self._apply_state_visuals(self._port_panel.current_state())
 
     def _on_state_changed(self, state: PortPanelState) -> None:
         self._apply_state_visuals(state)
@@ -218,9 +273,11 @@ class MainWindow(QMainWindow):
     def _run_auto_tune_for_port(self, state: PortPanelState, port: int) -> TunedPortResult:
         if self._loaded_data is None:
             raise ValueError("No Touchstone data is loaded.")
+        if self._simulation_result is None:
+            raise ValueError(self._simulation_error or "Simulation data unavailable.")
         _, load_s11, _ = self._extract_port_traces(port)
         result = optimize_matching_network(
-            frequency_hz=self._loaded_data.frequency_hz,
+            frequency_hz=self._simulation_result.frequency_hz,
             load_s11=load_s11,
             target_frequency_hz=state.target_frequency_hz,
             topology=state.topology,
@@ -228,7 +285,7 @@ class MainWindow(QMainWindow):
         )
         components_text = self._format_components(result.components)
         matched_s11 = self._compute_matched_s11(
-            frequency_hz=self._loaded_data.frequency_hz,
+            frequency_hz=self._simulation_result.frequency_hz,
             load_s11=load_s11,
             z0=state.z0,
             topology=state.topology,
@@ -244,12 +301,27 @@ class MainWindow(QMainWindow):
         )
 
     @staticmethod
-    def _state_key(state: PortPanelState, port: int) -> TuningKey:
+    def _state_key_with_setup(
+        state: PortPanelState,
+        port: int,
+        setup_state: SimulationSetupState,
+    ) -> TuningKey:
         return TuningKey(
             port=int(port),
             topology=state.topology,
             target_frequency_hz=float(state.target_frequency_hz),
             z0=float(state.z0),
+            sweep_type=setup_state.sweep_type,
+            sweep_start_hz=float(setup_state.start_frequency_hz),
+            sweep_stop_hz=float(setup_state.stop_frequency_hz),
+            sweep_points=int(setup_state.points),
+        )
+
+    def _state_key(self, state: PortPanelState, port: int) -> TuningKey:
+        return self._state_key_with_setup(
+            state=state,
+            port=port,
+            setup_state=self._simulation_setup_panel.current_state(),
         )
 
     def _refresh_visuals(
@@ -263,6 +335,11 @@ class MainWindow(QMainWindow):
             self._port_panel.clear_result()
             self._smith_chart.clear_traces()
             self._sparams_plot.clear_traces("No Touchstone data loaded")
+            return
+        if self._simulation_result is None:
+            self._port_panel.clear_result()
+            self._smith_chart.clear_traces()
+            self._sparams_plot.clear_traces(self._simulation_error or "Simulation data unavailable")
             return
 
         validation_error = self._validate_tuning_state(state)
@@ -284,7 +361,7 @@ class MainWindow(QMainWindow):
         if preview_s11 is None:
             try:
                 preview_s11 = self._compute_matched_s11(
-                    frequency_hz=self._loaded_data.frequency_hz,
+                    frequency_hz=self._simulation_result.frequency_hz,
                     load_s11=loaded_s11,
                     z0=state.z0,
                     topology=state.topology,
@@ -301,13 +378,13 @@ class MainWindow(QMainWindow):
         self._smith_chart.plot_matched_trace(preview_s11, label=matched_label)
         self._sparams_plot.plot_traces(
             SParameterTrace(
-                frequency_hz=self._loaded_data.frequency_hz,
+                frequency_hz=self._simulation_result.frequency_hz,
                 s11=loaded_s11,
                 s21=loaded_s21,
                 label="Loaded",
             ),
             SParameterTrace(
-                frequency_hz=self._loaded_data.frequency_hz,
+                frequency_hz=self._simulation_result.frequency_hz,
                 s11=preview_s11,
                 s21=None,
                 label=matched_label,
@@ -318,21 +395,20 @@ class MainWindow(QMainWindow):
         self,
         requested_port: int,
     ) -> tuple[int, ComplexArray, ComplexArray | None]:
-        if self._loaded_data is None:
-            raise ValueError("No Touchstone data is loaded.")
+        if self._simulation_result is None:
+            raise ValueError(self._simulation_error or "Simulation data unavailable.")
 
-        port_count = int(self._loaded_data.s.shape[1])
+        port_count = len(self._simulation_result.sii_by_port)
         if port_count <= 0:
-            raise ValueError("Loaded Touchstone data has no ports.")
+            raise ValueError("Simulation has no ports.")
         selected_port = max(1, min(requested_port, port_count))
 
-        loaded_s11 = self._loaded_data.sij(selected_port, selected_port)
+        loaded_s11 = self._simulation_result.sii_by_port[selected_port]
         loaded_s21: ComplexArray | None = None
-        if port_count >= 2:
-            if selected_port == 1:
-                loaded_s21 = self._loaded_data.sij(2, 1)
-            else:
-                loaded_s21 = self._loaded_data.sij(selected_port, 1)
+        if selected_port == 1:
+            loaded_s21 = self._simulation_result.sij_selected.get((2, 1))
+        else:
+            loaded_s21 = self._simulation_result.sij_selected.get((selected_port, 1))
         return selected_port, loaded_s11, loaded_s21
 
     def _compute_matched_s11(
@@ -543,14 +619,71 @@ class MainWindow(QMainWindow):
             if component.value <= 0.0:
                 return f"Component X{component.index} must be greater than 0."
 
-        if self._loaded_data is not None:
-            minimum = float(self._loaded_data.frequency_hz[0])
-            maximum = float(self._loaded_data.frequency_hz[-1])
+        if self._loaded_data is not None and self._simulation_result is None:
+            return self._simulation_error or "Simulation sweep is not available."
+
+        if self._simulation_result is not None:
+            minimum = float(self._simulation_result.frequency_hz[0])
+            maximum = float(self._simulation_result.frequency_hz[-1])
             if not (minimum <= state.target_frequency_hz <= maximum):
                 return (
-                    "Target frequency is outside loaded data range: "
+                    "Target frequency is outside simulation sweep range: "
                     f"{minimum:.3e} .. {maximum:.3e} Hz."
                 )
 
         return None
+
+    def _build_simulation_result(
+        self,
+        setup_state: SimulationSetupState,
+        *,
+        show_error_dialog: bool,
+    ) -> None:
+        self._tuned_results.clear()
+        self._port_panel.clear_result()
+        if self._loaded_data is None:
+            self._simulation_result = None
+            self._simulation_error = "No Touchstone data loaded."
+            self._freq_info = "Sweep: -"
+            self._refresh_status_bar()
+            return
+
+        settings = SimulationSettings(
+            sweep_type=setup_state.sweep_type,
+            start_hz=setup_state.start_frequency_hz,
+            stop_hz=setup_state.stop_frequency_hz,
+            points=setup_state.points,
+        )
+        try:
+            validate_simulation_settings(settings, self._loaded_data.frequency_hz)
+            sweep = build_sweep_frequency_vector(settings)
+            interpolated = interpolate_complex_sparameters(
+                source_frequency_hz=self._loaded_data.frequency_hz,
+                source_sparameters=self._loaded_data.s,
+                sweep_frequency_hz=sweep,
+            )
+            port_count = int(self._loaded_data.s.shape[1])
+            selected_pairs = tuple((port, 1) for port in range(2, port_count + 1))
+            self._simulation_result = extract_traces_for_plotting(
+                frequency_hz=sweep,
+                sparameters=interpolated,
+                selected_pairs=selected_pairs,
+            )
+            self._simulation_error = None
+            self._freq_info = f"Sweep: {sweep[0]:.3e} .. {sweep[-1]:.3e} Hz ({sweep.shape[0]} pts)"
+            self._refresh_status_bar()
+        except ValueError as exc:
+            self._simulation_result = None
+            self._simulation_error = str(exc)
+            self._freq_info = "Sweep: invalid"
+            self._refresh_status_bar()
+            if show_error_dialog:
+                QMessageBox.critical(self, "Simulation Setup Invalid", self._simulation_error)
+
+    def _refresh_workspace(self) -> None:
+        self._schematic_workspace.update_workspace(
+            file_path=self._loaded_path,
+            port_count=0 if self._loaded_data is None else int(self._loaded_data.s.shape[1]),
+            simulation_settings=self._simulation_setup_panel.current_state(),
+        )
 

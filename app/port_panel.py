@@ -91,6 +91,7 @@ class _ManualControlRow:
 
 class PortPanel(QWidget):
     auto_tune_requested = pyqtSignal(object)
+    auto_tune_all_requested = pyqtSignal(object)
     state_changed = pyqtSignal(object)
     manual_components_changed = pyqtSignal(object)
 
@@ -117,6 +118,7 @@ class PortPanel(QWidget):
         self._z0_input.setSuffix(" Ω")
 
         self._auto_tune_button = QPushButton("Auto-Tune")
+        self._auto_tune_all_button = QPushButton("Auto-Tune All Ports")
         self._result_components = QTextEdit()
         self._result_components.setReadOnly(True)
         self._result_components.setPlaceholderText("Optimized C/L values will appear here.")
@@ -180,7 +182,10 @@ class PortPanel(QWidget):
         inputs_form.addRow("Z0", self._z0_input)
         root.addWidget(inputs_group)
 
-        root.addWidget(self._auto_tune_button)
+        tune_row = QHBoxLayout()
+        tune_row.addWidget(self._auto_tune_button)
+        tune_row.addWidget(self._auto_tune_all_button)
+        root.addLayout(tune_row)
 
         manual_group = QGroupBox("Manual Preview Controls")
         manual_grid = QGridLayout(manual_group)
@@ -216,6 +221,7 @@ class PortPanel(QWidget):
 
     def _wire_events(self) -> None:
         self._auto_tune_button.clicked.connect(self._on_auto_tune_clicked)
+        self._auto_tune_all_button.clicked.connect(self._on_auto_tune_all_clicked)
         self._port_selector.currentIndexChanged.connect(self._emit_state_changed)
         self._topology_selector.currentIndexChanged.connect(self._on_topology_changed)
         self._target_frequency_hz.valueChanged.connect(self._emit_state_changed)
@@ -268,6 +274,9 @@ class PortPanel(QWidget):
 
     def _on_auto_tune_clicked(self) -> None:
         self.auto_tune_requested.emit(self.current_state())
+
+    def _on_auto_tune_all_clicked(self) -> None:
+        self.auto_tune_all_requested.emit(self.current_state())
 
     def _active_manual_components(self, topology: Topology) -> tuple[ManualComponent, ...]:
         count = _TOPOLOGY_COUNT[topology]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -16,13 +17,27 @@ from PyQt6.QtWidgets import (
 )
 
 from .optimizer import OptimizedComponent, optimize_matching_network
-from .port_panel import PortPanel, PortPanelState, TuneResultView
+from .port_panel import PortPanel, PortPanelState, Topology, TuneResultView
 from .smith_chart import SmithChartWidget
 from .sparams_plot import SParameterTrace, SParamsPlotWidget
 from .touchstone import TouchstoneData
 
 ComplexArray = NDArray[np.complex128]
 FloatArray = NDArray[np.float64]
+
+
+@dataclass(frozen=True)
+class TuningKey:
+    port: int
+    topology: Topology
+    target_frequency_hz: float
+    z0: float
+
+
+@dataclass(frozen=True)
+class TunedPortResult:
+    view: TuneResultView
+    matched_s11: ComplexArray
 
 
 class MainWindow(QMainWindow):
@@ -35,6 +50,7 @@ class MainWindow(QMainWindow):
 
         self._loaded_path: Path | None = None
         self._loaded_data: TouchstoneData | None = None
+        self._tuned_results: dict[TuningKey, TunedPortResult] = {}
 
         self._port_panel = PortPanel(self)
         self._smith_chart = SmithChartWidget(self)
@@ -54,6 +70,7 @@ class MainWindow(QMainWindow):
     def _wire_signals(self) -> None:
         self._port_panel.state_changed.connect(self._on_state_changed)
         self._port_panel.auto_tune_requested.connect(self._on_auto_tune_requested)
+        self._port_panel.auto_tune_all_requested.connect(self._on_auto_tune_all_requested)
 
     def _build_menu(self) -> None:
         menu = self.menuBar().addMenu("File")
@@ -114,6 +131,7 @@ class MainWindow(QMainWindow):
 
         frequency = self._loaded_data.frequency_hz
         port_count = self._loaded_data.s.shape[1]
+        self._tuned_results.clear()
         self._port_panel.set_available_port_count(port_count)
         self._port_panel.clear_result()
 
@@ -125,8 +143,7 @@ class MainWindow(QMainWindow):
         self._refresh_visuals(self._port_panel.current_state())
 
     def _on_state_changed(self, state: PortPanelState) -> None:
-        self._port_panel.clear_result()
-        self._refresh_visuals(state)
+        self._apply_state_visuals(state)
 
     def _on_auto_tune_requested(self, state: PortPanelState) -> None:
         validation_error = self._validate_tuning_state(state)
@@ -141,35 +158,99 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            _, load_s11, _ = self._extract_port_traces(state.port)
-            result = optimize_matching_network(
-                frequency_hz=self._loaded_data.frequency_hz,
-                load_s11=load_s11,
-                target_frequency_hz=state.target_frequency_hz,
-                topology=state.topology,
-                z0=state.z0,
-            )
-            components_text = self._format_components(result.components)
-            self._port_panel.set_result(
-                TuneResultView(
-                    components_text=components_text,
-                    s11_magnitude=result.s11_magnitude,
-                    vswr=result.vswr,
-                )
-            )
-            matched_s11 = self._compute_matched_s11(
-                frequency_hz=self._loaded_data.frequency_hz,
-                load_s11=load_s11,
-                z0=state.z0,
-                topology=state.topology,
-                components=result.components,
-            )
+            tuned = self._run_auto_tune_for_port(state, state.port)
         except (RuntimeError, ValueError) as exc:
             self._port_panel.clear_result()
             QMessageBox.critical(self, "Auto-Tune Failed", str(exc))
             return
 
-        self._refresh_visuals(state, matched_s11=matched_s11, matched_label="Auto-Tuned")
+        key = self._state_key(state, state.port)
+        self._tuned_results[key] = tuned
+        self._apply_state_visuals(state)
+
+    def _on_auto_tune_all_requested(self, state: PortPanelState) -> None:
+        validation_error = self._validate_tuning_state(state)
+        if validation_error is not None:
+            self._port_panel.clear_result()
+            QMessageBox.critical(self, "Invalid Tuning State", validation_error)
+            return
+
+        if self._loaded_data is None:
+            self._port_panel.clear_result()
+            QMessageBox.warning(self, "Auto-Tune All", "Load Touchstone data before auto-tuning.")
+            return
+
+        available_ports = min(4, int(self._loaded_data.s.shape[1]))
+        if available_ports <= 0:
+            self._port_panel.clear_result()
+            QMessageBox.critical(self, "Auto-Tune All Failed", "Loaded Touchstone data has no ports.")
+            return
+
+        tuned_count = 0
+        failures: list[str] = []
+        for port in range(1, available_ports + 1):
+            try:
+                tuned = self._run_auto_tune_for_port(state, port)
+            except (RuntimeError, ValueError) as exc:
+                failures.append(f"Port {port}: {exc}")
+                continue
+            self._tuned_results[self._state_key(state, port)] = tuned
+            tuned_count += 1
+
+        if failures:
+            if tuned_count == 0:
+                self._port_panel.clear_result()
+                QMessageBox.critical(self, "Auto-Tune All Failed", "\n".join(failures))
+            else:
+                QMessageBox.warning(self, "Auto-Tune All Partial", "\n".join(failures))
+
+        self._apply_state_visuals(state)
+
+    def _apply_state_visuals(self, state: PortPanelState) -> None:
+        tuned = self._tuned_results.get(self._state_key(state, state.port))
+        if tuned is None:
+            self._port_panel.clear_result()
+            self._refresh_visuals(state)
+            return
+        self._port_panel.set_result(tuned.view)
+        self._refresh_visuals(state, matched_s11=tuned.matched_s11, matched_label="Auto-Tuned")
+
+    def _run_auto_tune_for_port(self, state: PortPanelState, port: int) -> TunedPortResult:
+        if self._loaded_data is None:
+            raise ValueError("No Touchstone data is loaded.")
+        _, load_s11, _ = self._extract_port_traces(port)
+        result = optimize_matching_network(
+            frequency_hz=self._loaded_data.frequency_hz,
+            load_s11=load_s11,
+            target_frequency_hz=state.target_frequency_hz,
+            topology=state.topology,
+            z0=state.z0,
+        )
+        components_text = self._format_components(result.components)
+        matched_s11 = self._compute_matched_s11(
+            frequency_hz=self._loaded_data.frequency_hz,
+            load_s11=load_s11,
+            z0=state.z0,
+            topology=state.topology,
+            components=result.components,
+        )
+        return TunedPortResult(
+            view=TuneResultView(
+                components_text=components_text,
+                s11_magnitude=result.s11_magnitude,
+                vswr=result.vswr,
+            ),
+            matched_s11=matched_s11,
+        )
+
+    @staticmethod
+    def _state_key(state: PortPanelState, port: int) -> TuningKey:
+        return TuningKey(
+            port=int(port),
+            topology=state.topology,
+            target_frequency_hz=float(state.target_frequency_hz),
+            z0=float(state.z0),
+        )
 
     def _refresh_visuals(
         self,
